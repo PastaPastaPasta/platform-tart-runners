@@ -1,0 +1,57 @@
+#!/bin/bash
+# Hooks run by vm-run as the VM account; they inherit vm-run's Full Disk Access.
+#   vm-hook prestart VM   before `tart run`; non-zero exit keeps the VM stopped
+#   vm-hook stop VM       on SIGTERM; vm-run retries it every 10 s until the VM exits
+# Kept out of vm-run so changes here need no rebuild and no new FDA grant.
+set -u
+dir=$(cd "$(dirname "$0")" && pwd)
+case ${1:-} in
+prestart)
+  # Clones of one image share its MAC, and every VM's MAC gets a DHCP
+  # reservation in the Mac's shared bootpd. A shared MAC was live during the
+  # 2026-10-08 outage, when bootpd served no IPv4 to any shared-NAT VM on the
+  # Mac (other users' UTM VMs included); see DESIGN.md.
+  # Only Softnet VMs are visible here (their MAC is on softnet's command line).
+  mac=$(plutil -extract macAddress raw -o - "$TART_HOME/vms/${2:?vm}/config.json" 2>/dev/null | tr A-F a-f)
+  hit=$(ps -axo pid=,ruser=,args= | awk -v m="$mac" '{k = split($3, p, "/")} m != "" && p[k] == "softnet" {
+      for (i = 4; i < NF; i++) if ($i == "--vm-mac-address" && tolower($(i + 1)) == m) { print $1, $2; exit } }')
+  if [ -n "$hit" ]; then
+    # Shows whose it is: another VM, or a stale Softnet from this VM's last run.
+    echo "vm-hook: MAC $mac is in use: softnet pid ${hit% *} run by ${hit#* }, under: $(ps -o args= -p "$(ps -o ppid= -p "${hit% *}")")." \
+      "Not starting $2. Another VM: vmctl hold KIND, vmctl tart KIND set $2 --random-mac, vmctl release KIND" >&2
+    exit 1
+  fi
+  # macOS guests: Virtualization.framework keeps the guest's host key in the
+  # login keychain of the user running tart and fails with VZErrorDomain -9
+  # ("Failed to create new HostKey") while it is locked (macOS 15+). The
+  # account's keychain has its own random password (install-root.sh), readable
+  # only by the account and useless for logging in. Fed through `security -i`
+  # so it never appears in a process list.
+  # Absolute keychain path: under launchd's own security session the name
+  # "login.keychain" doesn't resolve (errSecNoSuchKeychain, -25294).
+  # Only macOS guests need this, so a failure blocks only them.
+  home=$(eval echo "~$(id -un)")
+  pw=$home/.config/platformci/keychain-pw
+  kc=$home/Library/Keychains/login.keychain-db
+  [ -s "$pw" ] || exit 0
+  to() { perl -e 'alarm shift; exec @ARGV' "$@"; }   # never hang vm-run's start
+  out=$(printf 'unlock-keychain -p "%s" "%s"\n' "$(cat "$pw")" "$kc" | to 30 security -i 2>&1)
+  if ! security show-keychain-info "$kc" >/dev/null 2>&1; then
+    echo "vm-hook: login keychain still locked: ${out:-no output}" >&2
+    case $(to 30 "$dir/tart" get "${2:?vm}" --format json 2>/dev/null) in
+      *'"darwin"'*) exit 1 ;;
+      *) echo "vm-hook: ${2} is not a macOS guest; starting anyway" >&2 ;;
+    esac
+  fi
+  ;;
+stop)
+  # Absolute path: the guest agent's PATH has no /sbin on macOS. Gated (macOS)
+  # guests need the exec token as the first stdin line; others ignore stdin.
+  tok=$TART_HOME/tokens/${2:?vm}
+  if [ -s "$tok" ]; then
+    exec "$dir/tart" exec -i "$2" sudo -n /sbin/shutdown -h now < "$tok"
+  fi
+  exec "$dir/tart" exec "$2" sudo -n /sbin/shutdown -h now
+  ;;
+*) sed -n 2,5p "$0"; exit 2 ;;
+esac

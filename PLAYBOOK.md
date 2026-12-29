@@ -282,6 +282,7 @@ No workflow changes at any point.
 | Maintenance stop (no sudo) | `vmctl hold KIND` … `vmctl tart KIND set …` … `vmctl release KIND` |
 | Run in a guest | `vmctl exec KIND CMD…` (root, non-interactive); scripts: `vmctl exec KIND bash -s < script` |
 | Linux image bump | edit `RUNNER_IMAGE` and the `DSI_*` pins in `versions.env`, re-run `install` and `vmctl provision linux`, then `vmctl exec linux bash -c 'cd /opt/platform-runner && docker compose up -d'` |
+| Linux runner version | nothing to do: `platform-runner-update.timer` in the guest moves the runner to the newest release at least 14 days old, only while it is idle, and goes back if it doesn't start. Log: `vmctl exec linux journalctl -u platform-runner-update`. A version that failed is named in `/opt/platform-runner/runner/failed` and tried again after a day. |
 | Rust bump on the v4.x branches | add the version to `MAC_RUST_TOOLCHAINS` in `versions.env`, re-run `install`, then, while the runner is idle, `vmctl provision macos` and `vmctl check macos` |
 | Xcode bump | new `MACOS_IMAGE` digest and re-run `install`. Then unregister (removal token), `vmctl hold macos`, `vmctl tart macos delete platform-macos`, `vmctl create macos`, `vmctl release macos`, `provision`, `check`, `t2`, register again. The VM name is fixed, so there is no side-by-side build. |
 | Agent wedged (exec fails or hangs) | `vmctl hold macos` (it may report "still running"), `vmctl tart macos stop platform-macos`, `vmctl release macos` |

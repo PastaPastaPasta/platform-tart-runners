@@ -72,6 +72,180 @@ docker pull -q "$RUNNER_IMAGE"
 # subnet until the operator runs `docker compose down && docker compose up -d`.
 net=$(docker network inspect platform-runner_default --format '{{(index .IPAM.Config 0).Subnet}}' 2>/dev/null || true)
 case $net in ""|198.18.*) ;; *) echo "note: compose network still on $net; recreate it when the runner is idle" ;; esac
+
+# The image's runner is pinned and its self-update is off, but GitHub stops giving
+# jobs to a runner a few months after its successor (2.337.0 died on 2026-12-25).
+# So the runner comes from runner/current, which this timer keeps up to date.
+cat > /usr/local/sbin/platform-runner-update <<'UPDATE'
+#!/usr/bin/env python3
+"""Move the runner container to the newest GitHub Actions runner that is MIN_AGE_DAYS old.
+
+Restarts it only while no job runs, and goes back if the new runner doesn't start listening.
+"""
+import datetime, hashlib, json, os, pathlib, re, shutil, subprocess, sys, time, urllib.request
+
+HOME = pathlib.Path("/opt/platform-runner")
+DIR, CURRENT = HOME / "runner", HOME / "runner/current"
+TRYING = DIR / "trying"  # while an update is unproven: the version to go back to
+FAILED = DIR / "failed"  # a version that didn't start, not tried again for a day
+MIN_AGE = datetime.timedelta(days=int(os.environ.get("MIN_AGE_DAYS", 14)))
+
+
+def key(version):
+    return [int(part) for part in version.split(".")]
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, cwd=HOME, check=True, capture_output=True, text=True, timeout=600, **kwargs).stdout
+
+
+def newest():
+    url = "https://api.github.com/repos/actions/runner/releases?per_page=20"
+    found = []
+    for release in json.load(urllib.request.urlopen(url, timeout=30)):
+        version = release["tag_name"].removeprefix("v")
+        age = datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(release["published_at"])
+        if release["draft"] or release["prerelease"] or age < MIN_AGE or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            continue
+        for asset in release["assets"]:
+            digest = asset.get("digest") or ""
+            if asset["name"] == f"actions-runner-linux-arm64-{version}.tar.gz" and digest.startswith("sha256:"):
+                found.append((key(version), version, digest.removeprefix("sha256:")))
+    return max(found)[1:]
+
+
+def install(version, digest):
+    new = DIR / "new"
+    shutil.rmtree(new, ignore_errors=True)
+    (new / "tree").mkdir(parents=True)
+    name = f"actions-runner-linux-arm64-{version}.tar.gz"
+    with urllib.request.urlopen(f"https://github.com/actions/runner/releases/download/v{version}/{name}",
+                                timeout=60) as response, open(new / name, "wb") as file:
+        shutil.copyfileobj(response, file)
+    if hashlib.sha256((new / name).read_bytes()).hexdigest() != digest:
+        sys.exit(f"{name} does not match GitHub's SHA-256")
+    run("tar", "-xzf", str(new / name), "-C", str(new / "tree"), "--no-same-owner")
+    (new / "tree").chmod(0o755)
+    run("sync", "-f", str(new / "tree"))
+    (new / "tree").rename(DIR / version)
+    shutil.rmtree(new)
+
+
+def point(version):
+    link = DIR / "current.new"
+    link.unlink(missing_ok=True)
+    link.symlink_to(version)
+    link.replace(CURRENT)
+
+
+def busy():
+    return "Runner.Worker" in run("docker", "compose", "top", "runner")
+
+
+def restart():
+    """True once the recreated runner listens for jobs. If the old one didn't close its
+    session with GitHub, the new one gets conflicts for a few minutes first."""
+    try:
+        run("docker", "compose", "up", "-d", "--force-recreate", "runner")
+        for _ in range(120):
+            time.sleep(5)
+            if "Listening for Jobs" in run("docker", "compose", "logs", "--no-log-prefix", "runner"):
+                time.sleep(10)  # GitHub refuses a deprecated version right after this line
+                return "is deprecated" not in run("docker", "compose", "logs", "--no-log-prefix", "runner")
+    except subprocess.SubprocessError as error:
+        print(f"{error}: {getattr(error, 'stderr', '')}")
+    return False
+
+
+def go_back():
+    """Undo an unproven update; TRYING stays until the old runner listens, so a later run finishes this."""
+    old = TRYING.read_text()
+    point(old)
+    if restart():
+        TRYING.unlink()
+        return f"back to {old}"
+    return f"{old} did not start either; trying again in an hour"
+
+
+DIR.mkdir(exist_ok=True)
+if TRYING.exists():  # a reboot or a failed step cut the last update short
+    if busy():  # perhaps still on the old container, so this proves nothing
+        sys.exit(print("an unfinished update waits for the current job"))
+    print(f"unfinished update: {go_back()}")
+    if not TRYING.exists():
+        sys.exit(1)
+stuck = TRYING.exists()  # the old version doesn't work any more either: only a newer one can help
+version, digest = newest()
+old = os.readlink(CURRENT) if CURRENT.is_symlink() else None
+failed = FAILED.exists() and FAILED.read_text() == version and time.time() - FAILED.stat().st_mtime < 86400
+if failed or (old and key(version) <= key(old)):
+    sys.exit()
+if not (DIR / version).exists():
+    install(version, digest)
+if not stuck and (not old or not run("docker", "compose", "ps", "-q", "--status", "running", "--status", "restarting",
+                      "runner")):
+    point(version)  # nothing runs yet; the operator starts it
+    sys.exit(print(f"runner {version} is ready"))
+if busy():
+    sys.exit(print(f"runner {version} waits for the current job"))
+marker = DIR / "trying.new"  # renamed into place, so it is never there half-written
+marker.write_text(old)
+run("sync", "-f", str(marker))
+marker.replace(TRYING)
+point(version)
+if restart():
+    TRYING.unlink()
+    print(f"runner {old} -> {version}")
+    for path in DIR.iterdir():
+        if path.is_dir() and not path.is_symlink() and path.name not in (version, old):
+            shutil.rmtree(path)
+else:
+    FAILED.write_text(version)
+    sys.exit(f"runner {version} did not start; {go_back()}")
+UPDATE
+chmod 0755 /usr/local/sbin/platform-runner-update
+cat > /etc/systemd/system/platform-runner-update.service <<'UNIT'
+[Unit]
+Description=Keep the GitHub Actions runner current
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/platform-runner-update
+UNIT
+cat > /etc/systemd/system/platform-runner-update.timer <<'UNIT'
+[Unit]
+Description=Look for a newer GitHub Actions runner every hour
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1h
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target
+UNIT
+systemctl daemon-reload
+[ -L "$D/runner/current" ] || /usr/local/sbin/platform-runner-update
+if [ ! -e "$D/compose.override.yaml" ]; then
+  # RUNNER_MANUALLY_TRAP_SIG: run.sh passes a stop on, so the runner closes its GitHub session.
+  cat > "$D/compose.override.yaml" <<'YAML'
+services:
+  runner:
+    environment:
+      RUNNER_MANUALLY_TRAP_SIG: '1'
+    volumes:
+      - ./runner/current:/opt/actions-runner:ro
+YAML
+  echo "note: if the runner is already running, run 'docker compose up -d' in $D while it is idle"
+fi
+if grep -qE '^ *- \./runner/current:/opt/actions-runner:ro$' "$D/compose.override.yaml"; then
+  systemctl enable --now platform-runner-update.timer
+else
+  systemctl disable --now platform-runner-update.timer 2>/dev/null || true
+  echo "note: runner updates are off: $D/compose.override.yaml needs the volume ./runner/current:/opt/actions-runner:ro and RUNNER_MANUALLY_TRAP_SIG=1; then provision again"
+fi
 touch /var/lib/platformci-provisioned
 sync
 echo "provisioned: $(lsb_release -ds), $(docker --version), compose $(docker compose version --short), image $RUNNER_IMAGE"

@@ -169,12 +169,11 @@ def go_back():
 
 DIR.mkdir(exist_ok=True)
 if TRYING.exists():  # a reboot or a failed step cut the last update short
-    if busy():
-        TRYING.unlink()  # it runs jobs, so it works
-    else:
-        print(f"unfinished update: {go_back()}")
-        if not TRYING.exists():
-            sys.exit(1)
+    if busy():  # perhaps still on the old container, so this proves nothing
+        sys.exit(print("an unfinished update waits for the current job"))
+    print(f"unfinished update: {go_back()}")
+    if not TRYING.exists():
+        sys.exit(1)
 stuck = TRYING.exists()  # the old version doesn't work any more either: only a newer one can help
 version, digest = newest()
 old = os.readlink(CURRENT) if CURRENT.is_symlink() else None
@@ -189,8 +188,10 @@ if not stuck and (not old or not run("docker", "compose", "ps", "-q", "--status"
     sys.exit(print(f"runner {version} is ready"))
 if busy():
     sys.exit(print(f"runner {version} waits for the current job"))
-TRYING.write_text(old)
-run("sync", "-f", str(TRYING))
+marker = DIR / "trying.new"  # renamed into place, so it is never there half-written
+marker.write_text(old)
+run("sync", "-f", str(marker))
+marker.replace(TRYING)
 point(version)
 if restart():
     TRYING.unlink()
@@ -242,6 +243,7 @@ fi
 if grep -q '/opt/actions-runner:ro' "$D/compose.override.yaml"; then
   systemctl enable --now platform-runner-update.timer
 else
+  systemctl disable --now platform-runner-update.timer 2>/dev/null || true
   echo "note: runner updates are off: $D/compose.override.yaml needs the volume ./runner/current:/opt/actions-runner:ro and RUNNER_MANUALLY_TRAP_SIG=1; then provision again"
 fi
 touch /var/lib/platformci-provisioned

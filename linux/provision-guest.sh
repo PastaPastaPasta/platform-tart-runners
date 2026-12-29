@@ -86,6 +86,8 @@ import datetime, hashlib, json, os, pathlib, re, shutil, subprocess, sys, time, 
 
 HOME = pathlib.Path("/opt/platform-runner")
 DIR, CURRENT = HOME / "runner", HOME / "runner/current"
+TRYING = DIR / "trying"  # while an update is unproven: the version to go back to
+FAILED = DIR / "failed"  # a version that didn't start, not tried again for a day
 MIN_AGE = datetime.timedelta(days=int(os.environ.get("MIN_AGE_DAYS", 14)))
 
 
@@ -143,39 +145,58 @@ def busy():
 def restart():
     """True once the recreated runner listens for jobs. If the old one didn't close its
     session with GitHub, the new one gets conflicts for a few minutes first."""
-    run("docker", "compose", "up", "-d", "--force-recreate", "runner")
-    for _ in range(120):
-        time.sleep(5)
-        if "Listening for Jobs" in run("docker", "compose", "logs", "--no-log-prefix", "runner"):
-            time.sleep(10)  # GitHub refuses a deprecated version right after this line
-            return "is deprecated" not in run("docker", "compose", "logs", "--no-log-prefix", "runner")
+    try:
+        run("docker", "compose", "up", "-d", "--force-recreate", "runner")
+        for _ in range(120):
+            time.sleep(5)
+            if "Listening for Jobs" in run("docker", "compose", "logs", "--no-log-prefix", "runner"):
+                time.sleep(10)  # GitHub refuses a deprecated version right after this line
+                return "is deprecated" not in run("docker", "compose", "logs", "--no-log-prefix", "runner")
+    except subprocess.SubprocessError as error:
+        print(f"{error}: {getattr(error, 'stderr', '')}")
     return False
 
 
+def go_back():
+    """Undo an unproven update; TRYING stays until the old runner listens, so a later run finishes this."""
+    old = TRYING.read_text()
+    point(old)
+    if restart():
+        TRYING.unlink()
+        return f"back to {old}"
+    return f"{old} did not start either; trying again in an hour"
+
+
 DIR.mkdir(exist_ok=True)
+if TRYING.exists():  # a reboot or a failed step cut the last update short
+    if busy():
+        TRYING.unlink()  # it runs jobs, so it works
+    else:
+        sys.exit(f"unfinished update: {go_back()}")
 version, digest = newest()
 old = os.readlink(CURRENT) if CURRENT.is_symlink() else None
-failed = DIR / "failed"  # a version that didn't start; not tried again
-if (old and key(version) <= key(old)) or (failed.exists() and failed.read_text() == version):
+failed = FAILED.exists() and FAILED.read_text() == version and time.time() - FAILED.stat().st_mtime < 86400
+if failed or (old and key(version) <= key(old)):
     sys.exit()
 if not (DIR / version).exists():
     install(version, digest)
-if not old or not run("docker", "compose", "ps", "-aq", "runner"):
+if not old or not run("docker", "compose", "ps", "-q", "--status", "running", "--status", "restarting",
+                      "runner"):
     point(version)  # nothing runs yet; the operator starts it
     sys.exit(print(f"runner {version} is ready"))
 if busy():
     sys.exit(print(f"runner {version} waits for the current job"))
+TRYING.write_text(old)
 point(version)
 if restart():
+    TRYING.unlink()
     print(f"runner {old} -> {version}")
     for path in DIR.iterdir():
         if path.is_dir() and not path.is_symlink() and path.name not in (version, old):
             shutil.rmtree(path)
 else:
-    failed.write_text(version)
-    point(old)
-    restart()
-    sys.exit(f"runner {version} did not start; back to {old}")
+    FAILED.write_text(version)
+    sys.exit(f"runner {version} did not start; {go_back()}")
 UPDATE
 chmod 0755 /usr/local/sbin/platform-runner-update
 cat > /etc/systemd/system/platform-runner-update.service <<'UNIT'
@@ -212,10 +233,13 @@ services:
     volumes:
       - ./runner/current:/opt/actions-runner:ro
 YAML
-elif ! grep -q '/opt/actions-runner:ro' "$D/compose.override.yaml"; then
-  echo "note: $D/compose.override.yaml needs the volume ./runner/current:/opt/actions-runner:ro and RUNNER_MANUALLY_TRAP_SIG=1"
+  echo "note: if the runner is already running, run 'docker compose up -d' in $D while it is idle"
 fi
-systemctl enable --now platform-runner-update.timer
+if grep -q '/opt/actions-runner:ro' "$D/compose.override.yaml"; then
+  systemctl enable --now platform-runner-update.timer
+else
+  echo "note: runner updates are off: $D/compose.override.yaml needs the volume ./runner/current:/opt/actions-runner:ro and RUNNER_MANUALLY_TRAP_SIG=1; then provision again"
+fi
 touch /var/lib/platformci-provisioned
 sync
 echo "provisioned: $(lsb_release -ds), $(docker --version), compose $(docker compose version --short), image $RUNNER_IMAGE"

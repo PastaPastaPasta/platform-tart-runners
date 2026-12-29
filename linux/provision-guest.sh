@@ -172,7 +172,10 @@ if TRYING.exists():  # a reboot or a failed step cut the last update short
     if busy():
         TRYING.unlink()  # it runs jobs, so it works
     else:
-        sys.exit(f"unfinished update: {go_back()}")
+        print(f"unfinished update: {go_back()}")
+        if not TRYING.exists():
+            sys.exit(1)
+stuck = TRYING.exists()  # the old version doesn't work any more either: only a newer one can help
 version, digest = newest()
 old = os.readlink(CURRENT) if CURRENT.is_symlink() else None
 failed = FAILED.exists() and FAILED.read_text() == version and time.time() - FAILED.stat().st_mtime < 86400
@@ -180,13 +183,14 @@ if failed or (old and key(version) <= key(old)):
     sys.exit()
 if not (DIR / version).exists():
     install(version, digest)
-if not old or not run("docker", "compose", "ps", "-q", "--status", "running", "--status", "restarting",
-                      "runner"):
+if not stuck and (not old or not run("docker", "compose", "ps", "-q", "--status", "running", "--status", "restarting",
+                      "runner")):
     point(version)  # nothing runs yet; the operator starts it
     sys.exit(print(f"runner {version} is ready"))
 if busy():
     sys.exit(print(f"runner {version} waits for the current job"))
 TRYING.write_text(old)
+run("sync", "-f", str(TRYING))
 point(version)
 if restart():
     TRYING.unlink()

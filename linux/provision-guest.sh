@@ -240,7 +240,7 @@ services:
 YAML
   echo "note: if the runner is already running, run 'docker compose up -d' in $D while it is idle"
 fi
-if grep -q '/opt/actions-runner:ro' "$D/compose.override.yaml"; then
+if grep -qE '^ *- \./runner/current:/opt/actions-runner:ro$' "$D/compose.override.yaml"; then
   systemctl enable --now platform-runner-update.timer
 else
   systemctl disable --now platform-runner-update.timer 2>/dev/null || true
